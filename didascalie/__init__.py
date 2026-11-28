@@ -40,6 +40,7 @@ from .models import (
     TextDescription,
 )
 from .vector import VectorNode, VectorShape, rasterize
+from .keypoints import Keypoint, KeypointSet
 
 __version__ = "0.4.0"
 __all__ = [
@@ -57,5 +58,7 @@ __all__ = [
     "TextDescription",
     "VectorNode",
     "VectorShape",
+    "Keypoint",
+    "KeypointSet",
     "rasterize",
 ]

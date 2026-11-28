@@ -81,7 +81,9 @@ class VectorShape:
 
     ``closed`` joins the last node back to the first. ``filled`` (meaningful
     only when closed) tells the application to fill the shape when it is
-    rasterized; other shapes are drawn as a thin stroke.
+    rasterized; other shapes are drawn as a thin stroke. ``attributes`` holds
+    the values given to the label's attributes, by name (see
+    ``DidascalieProject.set_label_schema``).
     """
 
     nodes: list = field(default_factory=list)
@@ -89,6 +91,7 @@ class VectorShape:
     filled: bool = True
     label_id: Optional[int] = None
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    attributes: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict, repr=False)
 
     # ---- construction
@@ -132,13 +135,14 @@ class VectorShape:
 
     @classmethod
     def from_dict(cls, d: dict) -> "VectorShape":
-        known = {"id", "labelId", "closed", "filled", "nodes"}
+        known = {"id", "labelId", "closed", "filled", "nodes", "attributes"}
         return cls(
             nodes=[VectorNode.from_dict(n) for n in d.get("nodes", [])],
             closed=bool(d.get("closed", False)),
             filled=bool(d.get("filled", False)),
             label_id=d.get("labelId"),
             id=d.get("id") or str(uuid.uuid4()),
+            attributes=dict(d.get("attributes") or {}),
             extra={k: v for k, v in d.items() if k not in known},
         )
 
@@ -150,6 +154,7 @@ class VectorShape:
             "closed": bool(self.closed),
             "filled": bool(self.filled),
             "nodes": [n.to_dict() for n in self.nodes],
+            **({"attributes": dict(self.attributes)} if self.attributes else {}),
         }
 
     # ---- geometry

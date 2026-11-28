@@ -45,7 +45,8 @@ class ProjectConfig:
     input_regex: str = ".*"
     recursive: bool = True
     folders_as_sequences: bool = False
-    # ``[{"name", "color", "shades"}]``; None when the project never listed them.
+    # ``[{"name", "color", "shades"}]``, plus ``attributes`` and ``keypoints``
+    # when the application set them; None when the project never listed them.
     segmentation_labels: Optional[list] = None
     # ``[{"name", "classes", "default"}]``, one entry per multiclass task.
     classification_tasks: Optional[list] = None

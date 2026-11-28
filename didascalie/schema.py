@@ -139,7 +139,10 @@ CREATE INDEX IF NOT EXISTS idx_vector_annotations_frame
 #      with the per-sequence windows of `sequence_display`
 #   8  regression values (`regressions`), declared in the config's
 #      `regression_tasks`
-SCHEMA_VERSION = 8
+#   9  label attributes and keypoint templates (`attributes`, `keypoints` in
+#      the config's `segmentation_labels`), attribute values on vector shapes,
+#      and keypoints placed in the editor (`keypoint_annotations`)
+SCHEMA_VERSION = 9
 
 # The version `enable_user_accounts` brings a project to: it applies the
 # version 4 layout below, and the application adds what came after on open.
@@ -342,14 +345,15 @@ CREATE TABLE IF NOT EXISTS ml_models (
 """
 
 # The tables that became per-user in version 4, with the columns they had before.
-# `regressions` came later, but a project created here holds it in the version
-# 3 layout too (see `REGRESSIONS_TABLE_V3`).
+# `regressions` and `keypoint_annotations` came later, but a project created
+# here holds them in the version 3 layout too (see `REGRESSIONS_TABLE_V3`).
 V3_PER_USER_TABLES = {
     "annotations": "id, frame_id, label_id, encoding, mask_data, modified_at",
     "vector_annotations": "id, frame_id, label_id, shapes, modified_at",
     "classifications": "id, frame_id, task_name, selected_classes, is_multilabel, modified_at",
     "text_descriptions": "id, frame_id, label_name, content, modified_at",
     "regressions": "id, frame_id, task_name, value, modified_at",
+    "keypoint_annotations": "id, frame_id, label_id, sets, modified_at",
 }
 
 # Regression values (per frame, per task, per user), as the application has
@@ -381,4 +385,33 @@ CREATE TABLE IF NOT EXISTS regressions (
     UNIQUE(frame_id, task_name)
 );
 CREATE INDEX IF NOT EXISTS idx_regressions_frame ON regressions(frame_id);
+"""
+
+# Keypoints (per frame, per label, per user): a JSON list of sets, as the
+# application has them since schema version 9. Added the first time keypoints
+# are stored.
+KEYPOINTS_TABLE = """
+CREATE TABLE IF NOT EXISTS keypoint_annotations (
+    id INTEGER PRIMARY KEY,
+    frame_id INTEGER NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
+    label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL DEFAULT 1 REFERENCES users(id) ON DELETE CASCADE,
+    sets JSON NOT NULL,
+    modified_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(frame_id, label_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_keypoint_annotations_frame ON keypoint_annotations(frame_id);
+"""
+
+# The same table for a project without accounts.
+KEYPOINTS_TABLE_V3 = """
+CREATE TABLE IF NOT EXISTS keypoint_annotations (
+    id INTEGER PRIMARY KEY,
+    frame_id INTEGER NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
+    label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE,
+    sets JSON NOT NULL,
+    modified_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(frame_id, label_id)
+);
+CREATE INDEX IF NOT EXISTS idx_keypoint_annotations_frame ON keypoint_annotations(frame_id);
 """

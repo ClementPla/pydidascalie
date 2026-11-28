@@ -21,6 +21,8 @@ from PIL import Image
 
 from .schema import (
     CREATE_SCHEMA_VERSION,
+    KEYPOINTS_TABLE,
+    KEYPOINTS_TABLE_V3,
     REGRESSIONS_TABLE,
     REGRESSIONS_TABLE_V3,
     SCHEMA,
@@ -30,6 +32,7 @@ from .schema import (
     V3_PER_USER_TABLES,
     VECTOR_TABLE_V2,
 )
+from .keypoints import Keypoint, KeypointSet, attribute_problem, template_problem
 from .models import (
     ProjectConfig,
     User,
@@ -437,8 +440,13 @@ class DidascalieProject:
             script = ["BEGIN;"]
             script += [f"ALTER TABLE {t} RENAME TO {t}_v3;" for t in old]
             # The tables just moved aside, in their current shape, and account 1.
-            # `regressions` is newer than version 4, so it comes separately.
-            current = SCHEMA_V4 + (REGRESSIONS_TABLE if "regressions" in old else "")
+            # `regressions` and `keypoint_annotations` are newer than version 4,
+            # so they come separately.
+            current = (
+                SCHEMA_V4
+                + (REGRESSIONS_TABLE if "regressions" in old else "")
+                + (KEYPOINTS_TABLE if "keypoint_annotations" in old else "")
+            )
             script.append(current)
             for table in old:
                 columns = V3_PER_USER_TABLES[table]
@@ -638,9 +646,16 @@ class DidascalieProject:
         config = self.config
         if config.segmentation_labels is None:
             return
-        shades = {l["name"]: l.get("shades") for l in config.segmentation_labels}
+        # Whatever else the config keeps per label (shades, attributes, a
+        # keypoint template) stays with it.
+        stored = {l["name"]: l for l in config.segmentation_labels}
         config.segmentation_labels = [
-            {"name": l.name, "color": l.color, "shades": shades.get(l.name)}
+            {
+                **stored.get(l.name, {}),
+                "name": l.name,
+                "color": l.color,
+                "shades": stored.get(l.name, {}).get("shades"),
+            }
             for l in self.get_labels()
         ]
         self.update_config(config)
@@ -1490,6 +1505,214 @@ class DidascalieProject:
             )
             for row in rows
         ]
+
+    # ==========================================
+    # Label attributes and keypoints
+    # ==========================================
+
+    def _label_by_id(self, label_id: int) -> Label:
+        label = next((l for l in self.get_labels() if l.id == label_id), None)
+        if label is None:
+            raise ValueError(f"No such label: {label_id}")
+        return label
+
+    def set_label_schema(
+        self,
+        label_id: int,
+        attributes: Optional[list] = None,
+        keypoints: Optional[Union[list, dict]] = None,
+    ) -> None:
+        """
+        Declare what a label's vector shapes and keypoints can be given, and
+        how its keypoints are placed. Replaces what the label had.
+
+        ``attributes`` is a list of definitions, each a dict with ``name``,
+        ``kind`` (``bool``, ``choice``, ``multichoice``, ``number`` or ``text``),
+        ``options`` for the two choice kinds, and optionally ``min``, ``max``
+        and ``integer`` for a number.
+
+        ``keypoints`` is the label's template: a list of point names, or a dict
+        ``{"points": [...], "edges": [[i, j], ...]}`` with the edges drawn
+        between points, by index. Without one, the label's keypoints are free
+        points.
+        """
+        label = self._label_by_id(label_id)
+        defs = []
+        for a in attributes or []:
+            d = {"name": str(a["name"]).strip(), "kind": a["kind"]}
+            if a.get("options"):
+                d["options"] = [str(o) for o in a["options"]]
+            for bound in ("min", "max"):
+                if a.get(bound) is not None:
+                    d[bound] = float(a[bound])
+            if a.get("integer"):
+                d["integer"] = True
+            defs.append(d)
+        problem = attribute_problem(defs)
+        if problem:
+            raise ValueError(problem)
+        template = None
+        if keypoints is not None:
+            if isinstance(keypoints, dict):
+                template = {"points": [str(p) for p in keypoints.get("points", [])]}
+                edges = [[int(a), int(b)] for a, b in keypoints.get("edges") or []]
+            else:
+                template = {"points": [str(p) for p in keypoints]}
+                edges = []
+            if edges:
+                template["edges"] = edges
+            problem = template_problem(template)
+            if problem:
+                raise ValueError(problem)
+
+        config = self.config
+        if config.segmentation_labels is None:
+            config.segmentation_labels = [
+                {"name": l.name, "color": l.color, "shades": None} for l in self.get_labels()
+            ]
+        for entry in config.segmentation_labels:
+            if entry["name"] == label.name:
+                entry.pop("attributes", None)
+                entry.pop("keypoints", None)
+                if defs:
+                    entry["attributes"] = defs
+                if template:
+                    entry["keypoints"] = template
+        self.update_config(config)
+
+    def get_label_schema(self, label_id: int) -> dict:
+        """A label's ``{"attributes": [...], "keypoints": template or None}``."""
+        label = self._label_by_id(label_id)
+        entry = next(
+            (l for l in self.config.segmentation_labels or [] if l["name"] == label.name), {}
+        )
+        return {
+            "attributes": list(entry.get("attributes") or []),
+            "keypoints": entry.get("keypoints"),
+        }
+
+    def _ensure_keypoint_table(self) -> None:
+        """Add ``keypoint_annotations`` to a project that lacks it, in the
+        layout of the project: with or without user accounts."""
+        if self._has_table("keypoint_annotations"):
+            return
+        table = KEYPOINTS_TABLE if self._user_scoped else KEYPOINTS_TABLE_V3
+        for statement in table.split(";"):
+            if statement.strip():
+                self._conn.execute(statement)
+
+    def set_keypoints(self, frame_id: int, label_id: int, sets: Iterable[KeypointSet]) -> None:
+        """
+        Replace the current user's keypoints of one label on a frame. An empty
+        list deletes them. The points of a label with a template each name
+        their slot in it; those of a label without one name none.
+        """
+        sets = [s for s in sets if s.points]
+        if not sets:
+            self.delete_keypoints(frame_id, label_id)
+            return
+        template = self.get_label_schema(label_id)["keypoints"]
+        slots = len(template["points"]) if template else 0
+        for s in sets:
+            s.label_id = label_id
+            for p in s.points:
+                if template is None and p.slot is not None:
+                    raise ValueError("this label has no template: its points take no slot")
+                if template is not None and not (p.slot is not None and 0 <= p.slot < slots):
+                    raise ValueError(f"a point of this label needs a slot from 0 to {slots - 1}")
+        data = json.dumps([s.to_dict() for s in sets])
+        self._ensure_keypoint_table()
+        column, placeholder, owner = self._owner()
+        self._conn.execute(
+            f"""INSERT INTO keypoint_annotations
+                (frame_id, label_id, sets, modified_at{column})
+                VALUES (?, ?, ?, datetime('now'){placeholder})
+                ON CONFLICT(frame_id, label_id{column})
+                DO UPDATE SET sets = excluded.sets, modified_at = excluded.modified_at""",
+            (frame_id, label_id, data, *owner),
+        )
+        self._commit()
+
+    def add_keypoints(
+        self, frame_id: int, label_id: int, points, attributes: Optional[dict] = None
+    ) -> list[KeypointSet]:
+        """
+        Add keypoints to those of a label on a frame, and return the new sets.
+
+        For a label with a template, ``points`` is one set, ``{name: (x, y)}``
+        (a set may leave names out), and ``attributes`` optionally gives the
+        points' attribute values by point name: ``{name: {attribute: value}}``.
+
+        For a label without one, ``points`` is a list of ``(x, y)``, each a set
+        of its own, and ``attributes`` (``{attribute: value}``) goes on each.
+        """
+        template = self.get_label_schema(label_id)["keypoints"]
+        attributes = attributes or {}
+        if template:
+            names = template["points"]
+            unknown = (set(points) | set(attributes)) - set(names)
+            if unknown:
+                raise ValueError(f"not in the template: {', '.join(sorted(unknown))}")
+            new = [
+                KeypointSet(
+                    points=[
+                        Keypoint(
+                            float(x),
+                            float(y),
+                            slot=names.index(name),
+                            attributes=dict(attributes.get(name) or {}),
+                        )
+                        for name, (x, y) in points.items()
+                    ],
+                    label_id=label_id,
+                )
+            ]
+        else:
+            new = [
+                KeypointSet(
+                    points=[Keypoint(float(x), float(y), attributes=dict(attributes))],
+                    label_id=label_id,
+                )
+                for x, y in points
+            ]
+        self.set_keypoints(frame_id, label_id, self.get_keypoints(frame_id, label_id) + new)
+        return new
+
+    def get_keypoints(self, frame_id: int, label_id: Optional[int] = None) -> list[KeypointSet]:
+        """The current user's keypoint sets on a frame, of one label or all."""
+        if not self._has_table("keypoint_annotations"):
+            return []
+        where, params = "frame_id = ?", [frame_id]
+        if label_id is not None:
+            where += " AND label_id = ?"
+            params.append(label_id)
+        mine, user = self._mine()
+        rows = self._conn.execute(
+            f"SELECT label_id, sets FROM keypoint_annotations WHERE {where}{mine}"
+            " ORDER BY label_id",
+            (*params, *user),
+        ).fetchall()
+        out = []
+        for row in rows:
+            for d in json.loads(row["sets"]):
+                s = KeypointSet.from_dict(d)
+                s.label_id = row["label_id"]  # the row is authoritative
+                out.append(s)
+        return out
+
+    def delete_keypoints(self, frame_id: int, label_id: Optional[int] = None) -> None:
+        """Delete the current user's keypoints on a frame, of one label or all."""
+        if not self._has_table("keypoint_annotations"):
+            return
+        where, params = "frame_id = ?", [frame_id]
+        if label_id is not None:
+            where += " AND label_id = ?"
+            params.append(label_id)
+        mine, user = self._mine()
+        self._conn.execute(
+            f"DELETE FROM keypoint_annotations WHERE {where}{mine}", (*params, *user)
+        )
+        self._commit()
 
     # ==========================================
     # Regressions (numbers given to a frame)
