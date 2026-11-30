@@ -273,6 +273,7 @@ deprecated alias for backwards compatibility with code written before the rebran
 
 **Frames:**
 - `add_frame(sequence_id, image, frame_index, relative_path, embed)` - Add a frame
+- `add_frame_reference(sequence_id, relative_path, width, height, frame_index, source)` - Add a frame read from a file of the image folder, without opening it; with a `FrameSource`, a plane of a microscopy file the application converts when it shows it
 - `get_frames(sequence_id)` - Get frames in a sequence
 - `get_frame_count()` - Get total frame count
 
@@ -310,6 +311,7 @@ deprecated alias for backwards compatibility with code written before the rebran
 - `get_users()` - Accounts of the project
 - `set_user(user)` - Choose whose annotations are read and written
 - `add_user(name, role)` - Add an account
+- `import_user_annotations(source, from_user, to_user, role, match_frames)` - Copy an account of another project of the same images (masks, shapes, keypoints, classifications, texts, regressions, reviews) into an account of this one; frames matched by content hash, path or position, labels by name
 
 **Bulk Operations:**
 - `import_folder(folder, pattern, recursive, folders_as_sequences, embed)` - Import folder

@@ -21,6 +21,7 @@ from PIL import Image
 
 from .schema import (
     CREATE_SCHEMA_VERSION,
+    FRAME_SOURCES_TABLE,
     KEYPOINTS_TABLE,
     KEYPOINTS_TABLE_V3,
     REGRESSIONS_TABLE,
@@ -494,6 +495,237 @@ class DidascalieProject:
         self._commit()
         return User(id=cursor.lastrowid, name=name, role=role)
 
+    # Tables copied by `import_user_annotations`: whether rows belong to a
+    # label, the columns copied besides frame_id / label_id / user_id, and the
+    # JSON column whose items carry a `labelId`.
+    _USER_TABLES = (
+        ("annotations", True, ("encoding", "mask_data", "modified_at"), None),
+        ("vector_annotations", True, ("shapes", "modified_at"), "shapes"),
+        ("keypoint_annotations", True, ("sets", "modified_at"), "sets"),
+        ("classifications", False, ("task_name", "selected_classes", "is_multilabel", "modified_at"), None),
+        ("text_descriptions", False, ("label_name", "content", "modified_at"), None),
+        ("regressions", False, ("task_name", "value", "modified_at"), None),
+    )
+
+    def import_user_annotations(
+        self,
+        source: Union[str, Path, "DidascalieProject"],
+        from_user: Union[int, str, None] = None,
+        to_user: Optional[str] = None,
+        role: str = "editor",
+        match_frames: str = "content_hash",
+    ) -> dict:
+        """
+        Copy one annotator's work from another project of the same images into
+        an account of this one, e.g. to gather into a single project the copies
+        that several graders annotated separately, one account each.
+
+        Everything that belongs to a user is copied: masks, vector shapes,
+        keypoints, classifications, text descriptions, regression values and
+        reviews. The images, sequences and settings of this project stay as
+        they are; classification, regression and text tasks that only
+        ``source`` declares are not added to its config.
+
+        Frames are matched by ``match_frames``:
+
+        - ``'content_hash'``: the same image content (default)
+        - ``'relative_path'``: the same stored path
+        - ``'position'``: the same sequence name and index in the sequence
+
+        A frame of ``source`` that matches no frame here, several, or one of
+        another size, is skipped. Labels are matched by name; a label of
+        ``source`` missing here is added, with its color there.
+
+        Args:
+            source: The other project, or the path of its .dida file (opened
+                and closed here). It is only read.
+            from_user: Account of ``source`` to copy, by name or id; None for
+                its first administrator. Must be None if ``source`` has no
+                accounts.
+            to_user: Account of this project that receives the copy, added
+                with ``role`` if there is none of that name. Defaults to the
+                name of ``from_user`` ('Imported' if ``source`` has no
+                accounts). What that account already has on the same frame and
+                label (or task) is replaced.
+            role: 'editor' or 'admin', for an account added here
+
+        Returns:
+            A summary: the receiving ``user``, the number of ``frames``
+            matched, the source frames skipped (``unmatched``, ``ambiguous``,
+            ``size_mismatch``), the names of the ``labels_created``, and the
+            number of rows ``copied`` per table.
+        """
+        if not self._user_scoped:
+            raise ValueError(
+                "This project has no user accounts: call enable_user_accounts() first"
+            )
+        if match_frames not in ("content_hash", "relative_path", "position"):
+            raise ValueError(
+                f"match_frames must be 'content_hash', 'relative_path' or "
+                f"'position', not {match_frames!r}"
+            )
+        src = source if isinstance(source, DidascalieProject) else DidascalieProject(source)
+        try:
+            if src.db_path.resolve() == self.db_path.resolve():
+                raise ValueError("Cannot import a project into itself")
+            return self._import_user_annotations(src, from_user, to_user, role, match_frames)
+        finally:
+            if src is not source:
+                src.close()
+
+    def _import_user_annotations(
+        self,
+        src: "DidascalieProject",
+        from_user: Union[int, str, None],
+        to_user: Optional[str],
+        role: str,
+        match_frames: str,
+    ) -> dict:
+        # Whose rows are read in the source.
+        if src._user_scoped:
+            current = src._user_id
+            try:
+                src.set_user(from_user)
+                src_user = src.user
+            finally:
+                src._user_id = current
+            where, args = " WHERE user_id = ?", (src_user.id,)
+        elif from_user is not None:
+            raise ValueError(f"{src.db_path} has no user accounts: from_user must be None")
+        else:
+            src_user, where, args = None, "", ()
+        name = to_user or (src_user.name if src_user else "Imported")
+
+        # Frames: source id -> id here.
+        def frames(project):
+            rows = project._conn.execute(
+                "SELECT f.id, f.content_hash, f.relative_path, f.width, f.height,"
+                " s.name AS sequence, f.frame_index"
+                " FROM frames f JOIN sequences s ON s.id = f.sequence_id"
+            ).fetchall()
+            for r in rows:
+                if match_frames == "position":
+                    key = (r["sequence"], r["frame_index"])
+                else:
+                    key = r[match_frames]
+                yield r["id"], key, (r["width"], r["height"])
+
+        here: dict = {}
+        for fid, key, size in frames(self):
+            if key is not None:
+                here.setdefault(key, []).append((fid, size))
+        theirs = list(frames(src))
+        count: dict = {}
+        for _, key, _ in theirs:
+            count[key] = count.get(key, 0) + 1
+        frame_map = {}
+        unmatched = ambiguous = size_mismatch = 0
+        for fid, key, size in theirs:
+            found = here.get(key, []) if key is not None else []
+            if not found:
+                unmatched += 1
+            elif len(found) > 1 or count[key] > 1:
+                ambiguous += 1
+            elif found[0][1] != size:
+                size_mismatch += 1
+            else:
+                frame_map[fid] = found[0][0]
+
+        # Labels: source id -> id here, checked before anything is written.
+        labels_here = {l.name: l for l in self.get_labels()}
+        instance_project = self.config.instance_segmentation_enabled
+        label_map, missing = {}, []
+        for label in src.get_labels():
+            mine = labels_here.get(label.name)
+            is_instance = mine.is_instance if mine else (instance_project or label.is_instance)
+            if is_instance != label.is_instance:
+                raise ValueError(
+                    f"Label {label.name!r} is {'' if label.is_instance else 'not '}an "
+                    f"instance label in {src.db_path} but is "
+                    f"{'' if is_instance else 'not '}one here"
+                )
+            if mine:
+                label_map[label.id] = mine.id
+            else:
+                missing.append(label)
+
+        def relabel(data: str, label_id: int) -> str:
+            items = json.loads(data)
+            if not any(isinstance(i, dict) and i.get("labelId", label_id) != label_id for i in items):
+                return data
+            for item in items:
+                if isinstance(item, dict) and "labelId" in item:
+                    item["labelId"] = label_id
+            return json.dumps(items)
+
+        copied = {}
+        with self.bulk():
+            user = next(
+                (u for u in self.get_users() if u.name.lower() == name.lower()), None
+            ) or self.add_user(name, role)
+            for label in missing:
+                label_map[label.id] = self.add_label(
+                    Label(name=label.name, color=label.color, is_instance=label.is_instance)
+                )
+
+            for table, labelled, columns, json_column in self._USER_TABLES:
+                if not src._has_table(table):
+                    continue
+                selected = ("frame_id",) + (("label_id",) if labelled else ()) + columns
+                rows = [
+                    dict(r)
+                    for r in src._conn.execute(
+                        f"SELECT {', '.join(selected)} FROM {table}{where}", args
+                    )
+                    if r["frame_id"] in frame_map
+                ]
+                copied[table] = len(rows)
+                if not rows:
+                    continue
+                if table == "regressions":
+                    self._ensure_regression_table()
+                elif table == "keypoint_annotations":
+                    self._ensure_keypoint_table()
+                inserted = selected + ("user_id",)
+                sql = (
+                    f"INSERT OR REPLACE INTO {table} ({', '.join(inserted)})"
+                    f" VALUES ({', '.join('?' * len(inserted))})"
+                )
+                for row in rows:
+                    row["frame_id"] = frame_map[row["frame_id"]]
+                    if labelled:
+                        row["label_id"] = label_map[row["label_id"]]
+                    if json_column:
+                        row[json_column] = relabel(row[json_column], row["label_id"])
+                    self._conn.execute(sql, (*(row[c] for c in selected), user.id))
+
+            if src._user_scoped:
+                reviews = src._conn.execute(
+                    "SELECT frame_id, reviewed_at FROM frame_reviews WHERE user_id = ?", args
+                ).fetchall()
+            else:
+                reviews = src._conn.execute(
+                    "SELECT id AS frame_id, NULL AS reviewed_at FROM frames WHERE reviewed"
+                ).fetchall()
+            reviews = [r for r in reviews if r["frame_id"] in frame_map]
+            for r in reviews:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO frame_reviews (frame_id, user_id, reviewed_at)"
+                    " VALUES (?, ?, COALESCE(?, CURRENT_TIMESTAMP))",
+                    (frame_map[r["frame_id"]], user.id, r["reviewed_at"]),
+                )
+            copied["frame_reviews"] = len(reviews)
+
+        return {
+            "user": user,
+            "frames": len(frame_map),
+            "unmatched": unmatched,
+            "ambiguous": ambiguous,
+            "size_mismatch": size_mismatch,
+            "labels_created": [l.name for l in missing],
+            "copied": copied,
+        }
+
     # ==========================================
     # Config
     # ==========================================
@@ -901,6 +1133,97 @@ class DidascalieProject:
         self._commit()
         return cursor.lastrowid
 
+    def add_frame_reference(
+        self,
+        sequence_id: int,
+        relative_path: Optional[str],
+        width: int,
+        height: int,
+        frame_index: Optional[int] = None,
+        source: Optional[FrameSource] = None,
+    ) -> int:
+        """
+        Add a frame whose pixels stay in a file, without opening it.
+
+        ``add_frame(..., embed=False)`` reads the image for its size; this
+        takes the size instead, so it also works for files this package cannot
+        decode. The path is relative to the project's image folder
+        (``config.input_folder``), where the application looks for it.
+
+        For a microscopy file (CZI, ND2, LIF, OME-TIFF...), give ``source``:
+        its ``source_path`` is the file, and the frame is the plane it names
+        (series, level, ``t``, ``z`` or None for a maximum projection, and
+        ``channels``, the file's channels in page order). The application
+        converts that plane when it shows the frame, which needs a version
+        that reads referenced microscopy frames (1.3.0 or later). ``relative_path`` may
+        then be None: the frame is named ``<file>#s<series>/t<t>/z<z>``, as
+        the application names the frames it imports. ``source.frame_id`` is
+        ignored.
+
+        Args:
+            sequence_id: ID of the parent sequence
+            relative_path: The image file, or None for a microscopy plane
+            width, height: Size of the image, or of the plane, in pixels;
+                masks of the frame are this size
+            frame_index: Index within sequence (auto-incremented if None)
+            source: The microscopy plane, for a microscopy file
+
+        Returns:
+            Frame ID
+        """
+        if source is None:
+            if not relative_path:
+                raise ValueError("A frame reference needs a path, or a microscopy source")
+            if Path(relative_path).suffix.lower().lstrip(".") in MICROSCOPY_EXTENSIONS:
+                raise ValueError(
+                    f"{relative_path} is a microscopy file: give `source` to say which plane"
+                )
+        elif relative_path is None:
+            z = "max" if source.z is None else source.z
+            relative_path = f"{source.source_path}#s{source.series}/t{source.t}/z{z}"
+
+        if frame_index is None:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(frame_index), -1) + 1 FROM frames WHERE sequence_id = ?",
+                (sequence_id,),
+            ).fetchone()
+            frame_index = row[0]
+
+        cursor = self._conn.execute(
+            """INSERT INTO frames
+               (sequence_id, frame_index, relative_path, content_hash,
+                embedded_data, width, height, reviewed)
+               VALUES (?, ?, ?, NULL, NULL, ?, ?, 0)""",
+            (sequence_id, frame_index, relative_path, int(width), int(height)),
+        )
+        frame_id = cursor.lastrowid
+        if source is not None:
+            # Statement by statement: executescript would commit an open bulk().
+            if not self._has_table("frame_sources"):
+                for statement in FRAME_SOURCES_TABLE.split(";"):
+                    if statement.strip():
+                        self._conn.execute(statement)
+            self._conn.execute(
+                """INSERT INTO frame_sources
+                   (frame_id, source_path, series, level, t, z, channels,
+                    physical_size_x, physical_size_y, physical_size_z)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    frame_id,
+                    source.source_path,
+                    source.series,
+                    source.level,
+                    source.t,
+                    source.z,
+                    json.dumps([int(c) for c in source.channels]),
+                    source.physical_size_x,
+                    source.physical_size_y,
+                    source.physical_size_z,
+                ),
+            )
+        self._commit()
+        return frame_id
+
     def get_frames(self, sequence_id: int) -> list[Frame]:
         """Get all frames in a sequence."""
         reviewed, mine = self._reviewed()
@@ -986,6 +1309,11 @@ class DidascalieProject:
 
         if row["embedded_data"]:
             image = Image.open(io.BytesIO(row["embedded_data"]))
+        elif (source := self.get_frame_source(frame_id)) is not None:
+            raise ValueError(
+                f"Frame {frame_id} is read from the microscopy file {source.source_path}, "
+                f"which only the application can decode"
+            )
         elif row["relative_path"] and input_folder:
             image = Image.open(Path(input_folder) / row["relative_path"])
         else:

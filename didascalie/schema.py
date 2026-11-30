@@ -387,6 +387,27 @@ CREATE TABLE IF NOT EXISTS regressions (
 CREATE INDEX IF NOT EXISTS idx_regressions_frame ON regressions(frame_id);
 """
 
+# Where a frame converted from a microscopy file comes from, as the application
+# has it since schema version 7 (`src-tauri/src/storage/schema.rs`). The same in
+# every layout; the application creates it IF NOT EXISTS when it upgrades a
+# project, so one added here is kept. Added the first time a frame refers to a
+# microscopy file.
+FRAME_SOURCES_TABLE = """
+CREATE TABLE IF NOT EXISTS frame_sources (
+    frame_id INTEGER PRIMARY KEY REFERENCES frames(id) ON DELETE CASCADE,
+    source_path TEXT NOT NULL,
+    series INTEGER NOT NULL,
+    level INTEGER NOT NULL DEFAULT 0,
+    t INTEGER NOT NULL,
+    z INTEGER,
+    channels TEXT NOT NULL,
+    physical_size_x REAL,
+    physical_size_y REAL,
+    physical_size_z REAL
+);
+CREATE INDEX IF NOT EXISTS idx_frame_sources_path ON frame_sources(source_path);
+"""
+
 # Keypoints (per frame, per label, per user): a JSON list of sets, as the
 # application has them since schema version 9. Added the first time keypoints
 # are stored.

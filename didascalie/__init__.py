@@ -42,7 +42,7 @@ from .models import (
 from .vector import VectorNode, VectorShape, rasterize
 from .keypoints import Keypoint, KeypointSet
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 __all__ = [
     "DidascalieProject",
     "LabelMedProject",  # deprecated alias
